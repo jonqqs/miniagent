@@ -59,12 +59,30 @@ def approve(name: str, tool_input: dict) -> bool:
         if len(preview) > 500:
             preview = preview[:500] + f"... [{len(str(value))} chars total]"
         print(f"      {key}: {preview}")
-    answer = input("  ! allow? [y/N] ").strip().lower()
+    if name == "write_file" and (tools.WORKSPACE / tool_input.get("path", "")).is_file():
+        print("      (this replaces the existing file)")
+    try:
+        answer = input("  ! allow? [y/N] ").strip().lower()
+    except EOFError:  # Ctrl-D
+        return False
     return answer in ("y", "yes")
+
+
+def run_tool(block) -> tuple[str, bool]:
+    """Run one tool call. Returns the text for the model and whether it failed."""
+    if block.name in tools.REQUIRES_APPROVAL and not approve(block.name, block.input):
+        return "The user denied this action. Do not retry it; ask them what to do instead.", True
+    try:
+        return tools.dispatch(block.name, block.input), False
+    except Exception as exc:
+        # Errors go back to the model as results, not as crashes. It can
+        # usually recover — a wrong path is information, not a dead end.
+        return f"{type(exc).__name__}: {exc}", True
 
 
 def run_turn(client: anthropic.Anthropic, messages: list) -> None:
     """Drive one user turn to completion, mutating `messages` as it goes."""
+    turn_start = len(messages) - 1  # where the user's message is
     while True:
         response = client.messages.create(
             model=MODEL,
@@ -82,21 +100,32 @@ def run_turn(client: anthropic.Anthropic, messages: list) -> None:
         # Safety classifiers can decline a request. That arrives as a normal
         # HTTP 200 with an empty or partial content list, so check this before
         # touching response.content or you get a confusing IndexError.
+        # Forget the whole turn: if it stayed in `messages` it would be sent
+        # again with every later question, and could be declined every time.
         if response.stop_reason == "refusal":
-            print("\n[the model declined this request]")
+            del messages[turn_start:]
+            print("\n[the model declined this request; it is dropped from the conversation]")
             return
 
         # Append the response *whole*. Pulling out just the text and appending
         # that would silently drop the thinking and tool_use blocks, and the
         # next request would then be missing the tool calls it needs to match
-        # results against.
-        messages.append({"role": "assistant", "content": response.content})
+        # results against. The one exception is a reply with nothing in it but
+        # thinking (or nothing at all), which the API does not accept back.
+        if any(block.type != "thinking" for block in response.content):
+            messages.append({"role": "assistant", "content": response.content})
 
         for block in response.content:
             if block.type == "thinking" and block.thinking:
                 print(f"\n\033[2m[thinking] {block.thinking}\033[0m")
             elif block.type == "text":
                 print(f"\n{block.text}")
+
+        # Out of max_tokens: the reply stops in the middle, and so may the input
+        # of its last tool call. Half a file is worse than no file.
+        cut_off = response.stop_reason == "max_tokens"
+        if cut_off:
+            print("\n[the reply was cut off at MAX_TOKENS; ask it to continue in smaller steps]")
 
         tool_uses = [b for b in response.content if b.type == "tool_use"]
         if not tool_uses:
@@ -106,27 +135,23 @@ def run_turn(client: anthropic.Anthropic, messages: list) -> None:
         # One tool_result per tool_use, all of them in a SINGLE user message.
         # Splitting them across several messages teaches the model to stop
         # requesting tools in parallel, and a missing result is a hard API error.
+        # That is why Ctrl-C does not just leave the loop: the calls it skips
+        # still get an answer.
         results = []
+        interrupted = False
         for block in tool_uses:
             print(f"\n  > {block.name}({block.input})")
 
-            if block.name in tools.REQUIRES_APPROVAL and not approve(block.name, block.input):
-                results.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": "The user denied this action. Do not retry it; ask them what to do instead.",
-                    "is_error": True,
-                })
-                continue
-
-            try:
-                output = tools.dispatch(block.name, block.input)
-                is_error = False
-            except Exception as exc:
-                # Errors go back to the model as results, not as crashes. It can
-                # usually recover — a wrong path is information, not a dead end.
-                output = f"{type(exc).__name__}: {exc}"
-                is_error = True
+            if cut_off:
+                output, is_error = "Not run: your reply was cut off. Use smaller steps.", True
+            elif interrupted:
+                output, is_error = "Not run: the user pressed Ctrl-C.", True
+            else:
+                try:
+                    output, is_error = run_tool(block)
+                except KeyboardInterrupt:
+                    interrupted = True
+                    output, is_error = "The user pressed Ctrl-C. This may have run partly.", True
 
             print(f"  < {output[:300]}{'...' if len(output) > 300 else ''}")
             results.append({
@@ -137,6 +162,8 @@ def run_turn(client: anthropic.Anthropic, messages: list) -> None:
             })
 
         messages.append({"role": "user", "content": results})
+        if cut_off or interrupted:
+            return  # back to the user
         # Loop back around: the model now sees its own tool calls and their
         # results, and decides what to do next.
 
@@ -150,7 +177,7 @@ def main() -> int:
     messages: list = []
 
     print(f"miniagent — workspace: {tools.WORKSPACE}")
-    print("Ctrl-D to quit.\n")
+    print("Ctrl-C to stop the agent, Ctrl-D to quit.\n")
 
     while True:
         try:
@@ -166,6 +193,8 @@ def main() -> int:
             run_turn(client, messages)
         except anthropic.APIError as exc:
             print(f"\n[API error] {exc}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("\n[stopped]")
 
 
 if __name__ == "__main__":
