@@ -10,11 +10,21 @@ emits a request saying "call `read_file` with this input". This file decides
 what that actually means.
 """
 
+import os
+import signal
 import subprocess
 from pathlib import Path
 
-# Everything the agent touches is confined to the directory it was started in.
+# The file tools are confined to the directory the agent was started in.
+# run_command is not: it starts there, but a shell command can go anywhere, and
+# your approval is the only thing in its way.
 WORKSPACE = Path.cwd().resolve()
+
+# Everything a tool returns stays in the conversation and is sent again, and paid
+# for, on every later step. One huge log file would fill the context window.
+MAX_OUTPUT = 50_000  # characters
+
+COMMAND_TIMEOUT = 60  # seconds
 
 # Tools the harness must ask the user about before running. This lives here as
 # data, but the *gate* itself lives in the harness (agent.py) — the tool should
@@ -39,11 +49,26 @@ def _safe_path(raw: str) -> Path:
     return path
 
 
+def _cut(text: str) -> str:
+    """Shorten `text` to MAX_OUTPUT, and say so: the model must not take a part for the whole."""
+    if len(text) <= MAX_OUTPUT:
+        return text
+    return (
+        text[:MAX_OUTPUT]
+        + f"\n[cut here: {len(text)} characters in total. Use run_command to see another part.]"
+    )
+
+
 def read_file(path: str) -> str:
     target = _safe_path(path)
     if not target.is_file():
         raise ToolError(f"Not a file: {path}")
-    return target.read_text(encoding="utf-8", errors="replace")
+    # Decode the bytes as they are. Replacing bad characters or line endings here
+    # would make the model write the damage back to the file.
+    try:
+        return target.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError(f"Not a UTF-8 text file: {path}") from None
 
 
 def write_file(path: str, content: str) -> str:
@@ -60,7 +85,6 @@ def list_files(path: str = ".") -> str:
     entries = sorted(
         f"{p.name}/" if p.is_dir() else p.name
         for p in target.iterdir()
-        if not p.name.startswith(".")
     )
     return "\n".join(entries) or "(empty)"
 
@@ -71,16 +95,27 @@ def run_command(command: str) -> str:
     Gated behind user approval in agent.py. Without that gate this is a remote
     shell driven by a language model, which is not a thing you want lying around.
     """
-    result = subprocess.run(
+    process = subprocess.Popen(
         command,
         shell=True,
         cwd=WORKSPACE,
-        capture_output=True,
-        text=True,
-        timeout=60,
+        stdin=subprocess.DEVNULL,  # or it would read what the user types
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=True,  # its own process group, so all of it can be stopped
     )
-    output = (result.stdout + result.stderr).strip()
-    return f"exit code {result.returncode}\n{output or '(no output)'}"
+    try:
+        output, _ = process.communicate(timeout=COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        raise ToolError(f"Stopped after {COMMAND_TIMEOUT} s. Output so far:\n{_cut(output)}") from None
+    except KeyboardInterrupt:
+        os.killpg(process.pid, signal.SIGKILL)
+        raise
+    return f"exit code {process.returncode}\n{output.strip() or '(no output)'}"
 
 
 # The schemas the model actually sees. Descriptions matter more than they look:
@@ -146,4 +181,4 @@ def dispatch(name: str, tool_input: dict) -> str:
     fn = _IMPLEMENTATIONS.get(name)
     if fn is None:
         raise ToolError(f"Unknown tool: {name}")
-    return fn(**tool_input)
+    return _cut(fn(**tool_input))

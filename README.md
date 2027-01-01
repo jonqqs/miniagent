@@ -18,7 +18,7 @@ model stops asking. That is the entire mechanism — everything else (memory,
 context management, sub-agents, permissions) is a decision about what goes into
 that conversation and what you allow.
 
-The loop is `run_turn()` in [`agent.py`](agent.py); it is about 60 lines.
+The loop is `run_turn()` in [`agent.py`](agent.py); it is about 90 lines.
 
 ## Setup
 
@@ -37,7 +37,15 @@ export ANTHROPIC_API_KEY=sk-ant-...
 ## Usage
 
 Run it from the directory you want the agent to work in. That directory becomes
-its workspace, and it cannot read or write outside it.
+its workspace, and the file tools cannot read or write outside it. Two things to
+know:
+
+- A shell command can reach anything you can. Your answer to `allow?` is the only
+  guard there, so read the command.
+- Reading needs no approval, and whatever is read is sent to the API. Do not start
+  it in a directory that holds secrets, such as a `.env` file.
+
+Needs Linux or macOS.
 
 ```bash
 cd ~/some-project
@@ -111,4 +119,5 @@ Left out to keep the loop readable. Each is a reasonable next exercise:
 | File | What is in it |
 | --- | --- |
 | [`agent.py`](agent.py) | The loop, the approval gate, and the REPL |
-| [`tools.py`](tools.py) | Tool schemas, their implementations, and the workspace sandbox |
+| [`tools.py`](tools.py) | Tool schemas, their implementations, and the workspace check |
+| [`test_agent.py`](test_agent.py) | Tests with a fake model, no API key needed: `pip install pytest && pytest` |
